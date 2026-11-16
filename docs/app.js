@@ -32,7 +32,10 @@ const est1rm = (w, r) => (r <= 1 ? w : w * (1 + r / 30)); // Epley
 const pad = (n) => String(n).padStart(2, '0');
 const keyOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const dateOf = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12); };
-const todayKey = () => keyOf(new Date());
+// The training day runs past midnight to the hour in settings (4 a.m. unless changed): a workout at 12:30 at
+// night still belongs to the evening before, for the date, the week and the streak.
+const dayOf = (ts) => keyOf(new Date(ts - (prefs().dayEnd || 0) * 3600e3));
+const todayKey = () => dayOf(Date.now());
 const addDays = (k, n) => { const d = dateOf(k); d.setDate(d.getDate() + n); return keyOf(d); };
 // Weeks start on the day picked in settings (Saturday unless changed).
 const weekStart = (k) => addDays(k, -((dateOf(k).getDay() - prefs().weekStart + 7) % 7));
@@ -316,6 +319,17 @@ function trainedDates(keep) {
 const ACTIVE_FOR_MS = 8 * 3600e3;
 const activeToday = () => sessionsDesc().find((s) => !s.finishedAt && (s.date === todayKey() || Date.now() - (s.startedAt || 0) < ACTIVE_FOR_MS)) || null;
 const hasUserData = () => [...R.values()].some((r) => r.type === 'routine' || r.type === 'session' || r.type === 'schedule' || r.type === 'body');
+// A workout's date is the training day it started in. Workouts dated by the calendar (saved before this
+// version, or by a phone that hasn't updated, or from an old backup file) and every workout after the day's end
+// hour changes are moved to their training day: the ones started between midnight and that hour go to the day
+// before. Runs on open, after a download, after a backup is restored and when the setting changes.
+function redateSessions() {
+  for (const s of sessions()) {
+    if (!s.startedAt) continue;
+    const k = dayOf(s.startedAt);
+    if (k !== s.date) { s.date = k; save(s); }
+  }
+}
 
 /* ============================== missed and postponed workouts ============================== */
 function saveDayPlan(change) {
@@ -423,9 +437,12 @@ function bmiInfo(kgV, cm) {
 /* ============================== settings ============================== */
 // Settings are a normal record, so they're backed up and come back after a reinstall like everything else.
 // effort: how hard each set was, as 'rpe' (6–10) or 'rir' (reps left), or 'off'. suggest: the next-weight line.
-// missed: the «فاتك تمرين» card and the ✕ on missed days.
-const PREF_DEFAULTS = { rest: 90, restSound: true, wake: false, coach: true, step: 2.5, plates: true, bar: 20, weekStart: 6, theme: 'auto', effort: 'off', suggest: true, missed: true };
-const TEXT_PREFS = new Set(['theme', 'effort']);
+// missed: the «فاتك تمرين» card and the ✕ on missed days. specials: whether a routine's set count includes the
+// warm-up, drop and failure sets ('in') or they come on top ('extra'). dayEnd: the hour after midnight the
+// training day ends at.
+const PREF_DEFAULTS = { rest: 90, restSound: true, wake: false, coach: true, step: 2.5, plates: true, bar: 20, weekStart: 6, theme: 'auto', effort: 'off', suggest: true, missed: true, specials: 'in', dayEnd: 4 };
+const TEXT_PREFS = new Set(['theme', 'effort', 'specials']);
+const DAY_END = [[0, '12 الليل'], [2, '2 الفجر'], [4, '4 الفجر'], [6, '6 الصبح']];
 function prefs() {
   const r = R.get('prefs');
   return Object.assign({}, PREF_DEFAULTS, live(r) && r.values ? r.values : {});
@@ -762,7 +779,7 @@ const Sync = {
       await setMeta('sync', { url: this.conf.url, key: this.conf.key, lastPull: this.lastPull, lastOk: Date.now() });
       this.error = tooBig ? 'too_big' : '';
       this.fails = 0;
-      if (got) safeRender();
+      if (got) { redateSessions(); safeRender(); } // the other phone may have changed when the day ends
     } catch (e) {
       this.error = navigator.onLine === false ? 'offline' : (e && e.message) || 'failed';
       // A wrong link stays wrong: don't spend data retrying it until the app is opened again.
@@ -884,6 +901,7 @@ async function importBackup(file) {
   if (apply.length) {
     await writeRecords(apply, true);
     for (const r of apply) { R.set(r.id, r); outbox.add(r.id); }
+    redateSessions();
     Sync.schedule(1000);
   }
   if (!meta.setup) await setMeta('setup', true);
@@ -1138,7 +1156,9 @@ function screenToday() {
     ${others.map((r) => `<button class="choice" type="button" data-act="start" data-rt="${r.id}"><span>${esc(r.name)}</span><span>${cnt(r.items.length, 'ex')}</span></button>`).join('')}
     <button class="choice" type="button" data-act="start" data-rt=""><span>تمرين حر</span><span>تختار التمارين بنفسك</span></button>
   </div>`;
-  return { title: 'اليوم', subtitle: fmt(F.long, t), html: h, tabs: true };
+  // After midnight and before the day's end, it's still yesterday's training day: the title says so.
+  const late = dayOf(Date.now()) !== keyOf(new Date());
+  return { title: 'اليوم', subtitle: fmt(F.long, t) + (late ? ` · يومك لين ${DAY_END.find(([h]) => h === prefs().dayEnd)?.[1] || prefs().dayEnd}` : ''), html: h, tabs: true };
 }
 
 /* ---------- session ---------- */
@@ -1453,6 +1473,7 @@ function screenSettings() {
       ${sw('suggest', 'اقتراح الوزن الجاي', 'سطر تحت «آخر مرة» يقول لك تزيد الوزن أو العدّات، أو تاخذ أسبوع أخف')}
       ${sw('missed', 'تنبيه التمرين الفايت', 'بطاقة في «اليوم» لما يفوتك تمرين من جدولك: تسويه، أو تأجّل الجدول، أو تتخطّاه')}
       ${row('صعوبة الجولة', 'بعد كل جولة تختار كم كانت صعبة. RPE من 6 إلى 10، وRIR كم عدّة كان باقي لك', seg('effort', [['off', 'إيقاف'], ['rpe', 'RPE'], ['rir', 'RIR']], 'صعوبة الجولة'))}
+      ${row('الإحماء والدروب والفشل', 'لو التمرين اليومي 4 جولات: «من ضمنها» يعطيك 4 جولات بالإحماء، و«زيادة عليها» يعطيك 4 جولات عادية والإحماء فوقها', seg('specials', [['in', 'من ضمنها'], ['extra', 'زيادة عليها']], 'الإحماء والدروب والفشل'))}
       ${row('خطوة زر + و − للوزن', 'كم كيلو يزيد أو ينقص الوزن مع كل ضغطة', seg('step', [[1, '1'], [1.25, '1.25'], [2.5, '2.5'], [5, '5']], 'خطوة الوزن'))}
     </section>
     <section class="card settings">
@@ -1463,6 +1484,7 @@ function screenSettings() {
     <section class="card settings">
       <h2 class="set-h">الأسبوع والمظهر</h2>
       ${row('بداية الأسبوع', 'للجدول ولعدّ أيام النادي', seg('weekStart', [[6, 'السبت'], [0, 'الأحد'], [1, 'الاثنين']], 'بداية الأسبوع'))}
+      ${row('يوم التمرين ينتهي', 'التمرين بعد 12 الليل وقبل هالساعة ينحسب لليوم اللي قبله، عشان ما تنكسر سلسلتك', seg('dayEnd', DAY_END, 'يوم التمرين ينتهي'))}
       ${row('المظهر', 'تلقائي يمشي مع وضع الجوال', seg('theme', [['auto', 'تلقائي'], ['light', 'فاتح'], ['dark', 'داكن']], 'المظهر'))}
     </section>
     <p class="fine">الإعدادات تنحفظ مع نسختك الاحتياطية، وترجع لو ثبّت التطبيق من جديد.</p>
@@ -1509,7 +1531,7 @@ function screenSessionPushed() {
 function screenPlan() {
   const sch = scheduleRec();
   const rts = routines();
-  const tdow = new Date().getDay();
+  const tdow = dateOf(todayKey()).getDay();
   const opts = (sel) => '<option value="">راحة</option>' + rts.map((r) => `<option value="${r.id}" ${r.id === sel ? 'selected' : ''}>${esc(r.name)}</option>`).join('');
   let h = `<div class="sec-title"><h2>جدول الأسبوع</h2><span>يبدأ ${DAY_NAME[prefs().weekStart]}</span></div>
     <section class="card"><ul class="week-plan">
@@ -1820,13 +1842,14 @@ function pickExercise(exId) {
   let swapped = -1;
   if (p && p.kind === 'session') {
     const s = R.get(p.sid);
-    if (live(s)) { s.items.push(itemFromTarget(exId, 3, 0, 0, s)); save(s); }
+    if (live(s)) { s.items.push(itemFromTarget(exId, 0, 0, 0, s)); save(s); }
   } else if (p && p.kind === 'swap') {
-    // Same number of working sets, the same target and rest; the weights come from the new exercise's last time.
+    // The same number of sets as on screen, the same target and rest; the weights come from the new exercise's last time.
     const s = R.get(p.sid), old = live(s) ? s.items[p.i] : null;
     if (old && old.ex === p.ex && !old.sets.some((x) => x.done)) {
       const t = old.target;
-      s.items[p.i] = itemFromTarget(exId, t ? t.sets : old.sets.filter((x) => x.t !== 'w').length, t ? t.reps : 0, 0, s, old.rest);
+      const n = t ? t.sets : prefs().specials === 'extra' ? old.sets.filter((x) => !x.t).length : old.sets.length;
+      s.items[p.i] = itemFromTarget(exId, n, t ? t.reps : 0, 0, s, old.rest);
       if (t) s.items[p.i].target = t;
       UI.setPanel = null;
       save(s);
@@ -2386,23 +2409,40 @@ function lastRestFor(exId) {
   }
   return 0;
 }
-// A new exercise in a workout: last time's warm-ups first, then the working sets with last time's weights.
+// The sets of an exercise in a new workout, from last time's done sets. n is the plan's set count; with none
+// (0), last time's sets come back as they were, or 3 sets the first time. Last time's warm-ups at the start and
+// its drop and failure sets at the end come back in their places with their numbers; the working sets between
+// take last time's working weights and the plan's reps.
+// Settings «من ضمنها» (specials 'in'): n counts every set, so those sets take working sets' places, keeping one
+// working set at least (the warm-ups give way first). «زيادة عليها» ('extra'): n working sets, the others on top.
+function layoutSets(n, reps, weight, last) {
+  const done = last ? last.sets : [];
+  let a = 0, b = done.length;
+  while (a < b && done[a].t === 'w') a++;
+  while (b > a && (done[b - 1].t === 'd' || done[b - 1].t === 'f')) b--;
+  let warm = done.slice(0, a), end = done.slice(b);
+  const mid = done.slice(a, b);
+  let work;
+  if (!n) work = done.length ? Math.max(1, mid.length) : 3;
+  else if (prefs().specials === 'extra') work = n;
+  else {
+    while (warm.length + end.length > n - 1 && warm.length) warm = warm.slice(1);
+    while (warm.length + end.length > n - 1 && end.length) end = end.slice(1);
+    work = n - warm.length - end.length;
+  }
+  const again = (x) => ({ w: x.w, r: x.r, done: false, t: x.t });
+  return [
+    ...warm.map(again),
+    ...Array.from({ length: work }, (_, j) => {
+      const ls = mid.length ? mid[Math.min(j, mid.length - 1)] : null;
+      return { w: (ls && ls.w) || weight || 0, r: reps || (ls && ls.r) || 0, done: false };
+    }),
+    ...end.map(again),
+  ];
+}
+// A new exercise in a workout, as planned (sets × reps from a routine) or as last time (sets 0).
 function itemFromTarget(ex, sets, reps, weight, s, rest) {
-  const last = lastSetsFor(ex, s);
-  const warm = last ? last.sets.filter((x) => x.t === 'w') : [];
-  const work = last ? last.sets.filter((x) => x.t !== 'w') : [];
-  const n = Math.max(1, sets || 3);
-  const it = {
-    ex,
-    target: sets && reps ? { sets, reps } : null,
-    sets: [
-      ...warm.map((x) => ({ w: x.w, r: x.r, done: false, t: 'w' })),
-      ...Array.from({ length: n }, (_, j) => {
-        const ls = work.length ? work[Math.min(j, work.length - 1)] : null;
-        return { w: (ls && ls.w) || weight || 0, r: reps || (ls && ls.r) || 0, done: false };
-      }),
-    ],
-  };
+  const it = { ex, target: sets && reps ? { sets, reps } : null, sets: layoutSets(sets, reps, weight, lastSetsFor(ex, s)) };
   const r = rest || lastRestFor(ex);
   if (r) it.rest = r;
   return it;
@@ -2835,12 +2875,14 @@ const actions = {
   pref: (b) => {
     const k = b.dataset.k;
     setPref(k, TEXT_PREFS.has(k) ? b.dataset.v : Number(b.dataset.v));
+    if (k === 'dayEnd') redateSessions();
     render();
   },
   'reset-prefs': (b) => {
     if (!armed(b, 'متأكد؟ اضغط مرة ثانية')) return;
     const r = R.get('prefs');
     if (r) { r.values = {}; save(r); }
+    redateSessions();
     applyTheme();
     render();
     toast('رجعت الإعدادات الافتراضية');
@@ -3038,6 +3080,7 @@ async function boot() {
     Sync.lastPull = meta.sync.lastPull || 0;
   }
   if (meta.prefs && meta.prefs.coach === false && !R.get('prefs')) setPref('coach', false);
+  if (!storageBroken) redateSessions();
   applyTheme();
   UI.screen = meta.setup || storageBroken ? 'today' : 'setup';
   // Opened from a shared plan's link: show the plan. A first-timer sets up first, then sees it.
